@@ -4,8 +4,6 @@
 Metadata from official APIs. Every downloaded item stays PENDING_REVIEW until
 an editor validates identity, attribution and license evidence.
 """
-
-
 from __future__ import annotations
 
 import argparse
@@ -13,6 +11,7 @@ import csv
 import hashlib
 import html
 import io
+import json
 import logging
 import re
 import time
@@ -25,34 +24,14 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 LOGGER = logging.getLogger("ofelia")
-
-
 FIELDS = [
-    "image_id", 
-    "species_id", 
-    "scientific_name", 
-    "provider", 
-    "provider_image_id",
-    "source_url", 
-    "image_url", 
-    "author", 
-    "attribution", 
-    "license",
-    "license_version", 
-    "license_url", 
-    "license_checked_at", 
-    "download_date",
-    "original_path", 
-    "sha256", 
-    "modifications", 
-    "status", 
-    "license_raw",
+    "image_id", "species_id", "scientific_name", "provider", "provider_image_id",
+    "source_url", "image_url", "author", "attribution", "license",
+    "license_version", "license_url", "license_checked_at", "download_date",
+    "original_path", "sha256", "modifications", "status", "license_raw",
 ]
 
-
-
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
-
 ACCEPTED = {"CC0", "CC BY", "CC BY-SA"}
 
 
@@ -115,7 +94,7 @@ class Candidate:
 
 class Client:
     def __init__(self, contact: str):
-        user_agent = f"OFELIA ImageCollector/0.1 ({contact}) python-httpx"
+        user_agent = f"OFELIAImageCollector/0.1 ({contact}) python-httpx"
         self.client = httpx.Client(
             headers={"User-Agent": user_agent, "Accept": "application/json"},
             timeout=httpx.Timeout(30.0, connect=15.0),
@@ -221,7 +200,7 @@ def gbif_candidates(client: Client, species_id: str, limit: int):
                 return
 
 
-def wikipedia_candidates(client: Client, species_id: str, limit: int):
+def commons_candidates(client: Client, species_id: str, limit: int):
     name = species_id.replace("_", " ")
     # Discover files *directly* in the taxon's Commons category; no broad search.
     data = client.json(
@@ -263,7 +242,99 @@ def read_species(path: Path):
                 yield species_id, name
 
 
-def save_candidate(client: Client, candidate: Candidate, output: Path, hashes: set[str]) -> dict | None:
+class LocalStorage:
+    """Preserve the original local directory and CSV format."""
+
+    def __init__(self, output: str):
+        self.root = Path(output)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.csv_path = self.root / "images.csv"
+
+    def load_rows(self) -> list[dict]:
+        if not self.csv_path.exists():
+            return []
+        with self.csv_path.open(newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    def save(self, relative: Path, raw: bytes, row: dict, content_type: str):
+        destination = self.root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(raw)
+        empty = not self.csv_path.exists() or self.csv_path.stat().st_size == 0
+        with self.csv_path.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            if empty:
+                writer.writeheader()
+            writer.writerow(row)
+
+    def finalize(self, rows: list[dict]):
+        pass
+
+
+class GCSStorage:
+    """Single-writer storage backend with durable per-image metadata."""
+
+    def __init__(self, uri: str, project: str | None = None):
+        from google.cloud import storage
+        from google.api_core.exceptions import PreconditionFailed
+
+        parsed = urlparse(uri)
+        if parsed.scheme != "gs" or not parsed.netloc or parsed.query or parsed.fragment:
+            raise ValueError("Expected gs://bucket[/prefix]")
+        self.client = storage.Client(project=project)
+        self.bucket = self.client.bucket(parsed.netloc)
+        self.prefix = parsed.path.strip("/")
+        self.precondition_failed = PreconditionFailed
+        # Fail early if the bucket is missing or the identity cannot list objects.
+        self.bucket.reload()
+
+    def key(self, relative: str) -> str:
+        return "/".join(part for part in (self.prefix, relative) if part)
+
+    def load_rows(self) -> list[dict]:
+        prefix = self.key("metadata/records/")
+        rows = []
+        for blob in self.client.list_blobs(self.bucket, prefix=prefix):
+            if blob.name.endswith(".json"):
+                rows.append(json.loads(blob.download_as_text(encoding="utf-8")))
+        return rows
+
+    def save(self, relative: Path, raw: bytes, row: dict, content_type: str):
+        image_key = self.key(f"images/{relative.as_posix()}")
+        blob = self.bucket.blob(image_key)
+        blob.metadata = {"sha256": row["sha256"], "image_id": row["image_id"]}
+        try:
+            blob.upload_from_string(raw, content_type=content_type, if_generation_match=0)
+        except self.precondition_failed:
+            # A previous run may have uploaded the image but not its JSON record.
+            blob.reload()
+            if (blob.metadata or {}).get("sha256") != row["sha256"]:
+                raise RuntimeError(f"Existing object has a different or unknown checksum: {image_key}")
+        row["original_path"] = f"gs://{self.bucket.name}/{image_key}"
+        record = self.bucket.blob(self.key(f"metadata/records/{row['image_id']}.json"))
+        try:
+            record.upload_from_string(
+                json.dumps(row, ensure_ascii=False),
+                content_type="application/json",
+                if_generation_match=0,
+            )
+        except self.precondition_failed:
+            existing = json.loads(record.download_as_text(encoding="utf-8"))
+            if (existing["sha256"], existing["original_path"]) != (row["sha256"], row["original_path"]):
+                raise RuntimeError(f"Conflicting metadata for {row['image_id']}")
+            row.update(existing)
+
+    def finalize(self, rows: list[dict]):
+        # CSV is a convenience export; JSON records are the source of truth.
+        buffer = io.StringIO(newline="")
+        writer = csv.DictWriter(buffer, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+        blob = self.bucket.blob(self.key("metadata/images.csv"))
+        blob.upload_from_string(buffer.getvalue().encode("utf-8"), content_type="text/csv; charset=utf-8")
+
+
+def save_candidate(client: Client, candidate: Candidate, output: LocalStorage | GCSStorage, hashes: set[str]) -> dict | None:
     """Download and verify image. Never modify photo pixels in this stage."""
     try:
         response = client.request(candidate.image_url)
@@ -286,12 +357,8 @@ def save_candidate(client: Client, candidate: Candidate, output: Path, hashes: s
             return None
         #relative = Path("originals") / candidate.provider / f"{candidate.image_id}.{suffix}"
         relative = Path(candidate.species_id) / f"{candidate.image_id}.{suffix}"
-        destination = output / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(raw)
-        hashes.add(digest)
         # 'pending_review' means not publishable until a human verifies rights and taxon.
-        return {
+        row = {
             "image_id": candidate.image_id,
             "species_id": candidate.species_id,
             "scientific_name": candidate.scientific_name,
@@ -316,57 +383,56 @@ def save_candidate(client: Client, candidate: Candidate, output: Path, hashes: s
         LOGGER.warning("Download skipped: %s (%s)", candidate.source_url, e)
         return None
 
+    content_type = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp", "tif": "image/tiff"}[suffix]
+    # Storage errors must not be mistaken for rejected downloads.
+    output.save(relative, raw, row, content_type)
+    hashes.add(digest)
+    return row
+
 
 def main():
     parser = argparse.ArgumentParser(description="OFELIA image collector MVP")
     parser.add_argument("--species", type=Path, default=Path("species_306.csv"))
-    parser.add_argument("--out", type=Path, default=Path("data"))
+    parser.add_argument("--out", default="data", help="Local folder or gs://bucket/prefix")
+    parser.add_argument("--project", default=None, help="Google Cloud project ID (optional)")
     parser.add_argument("--contact", required=True, help="Real email or website URL for Wikimedia-compliant User-Agent")
     parser.add_argument("--limit-per-source", type=int, default=3)
     args = parser.parse_args()
     if not (1 <= args.limit_per_source <= 100):
         parser.error("--limit-per-source must be between 1 and 100 (small batch MVP)")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    args.out.mkdir(parents=True, exist_ok=True)
-    csv_path = args.out / "images.csv"
-    old_rows = []
-    if csv_path.exists():
-        with csv_path.open(newline="", encoding="utf-8") as f:
-            old_rows = list(csv.DictReader(f))
+    output = GCSStorage(args.out, args.project) if args.out.startswith("gs://") else LocalStorage(args.out)
+    old_rows = output.load_rows()
+    LOGGER.info("Loaded %s existing metadata records", len(old_rows))
     known_ids = {r["image_id"] for r in old_rows}
     known_hashes = {r["sha256"] for r in old_rows}
     client = Client(args.contact)
     total = 0
     try:
-        with csv_path.open("a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=FIELDS)
-            if not old_rows:
-                writer.writeheader()
-            for species_id, name in read_species(args.species):
-                LOGGER.info("Species %s: %s", species_id, name)
-                #adapters = [inat_candidates, gbif_candidates, wikipedia_candidates]
-                adapters = [inat_candidates]
-                for adapter in adapters:
-                    try:
-                        for cand in adapter(client, species_id, args.limit_per_source):
-                            if cand.image_id in known_ids:
-                                continue
-                            if cand.license not in ACCEPTED:
-                                continue
-                            if cand.license != "CC0" and not (cand.author or cand.attribution):
-                                LOGGER.info("Missing photographer credit: %s", cand.source_url)
-                                continue
-                            row = save_candidate(client, cand, args.out, known_hashes)
-                            if row is not None:
-                                writer.writerow(row)
-                                f.flush()
-                                known_ids.add(cand.image_id)
-                                total += 1
-                    except (httpx.HTTPError, ValueError, KeyError) as e:
-                        LOGGER.warning("Source %s failed for %s: %s", adapter.__name__, name, e)
+        for species_id, name in read_species(args.species):
+            LOGGER.info("Species %s: %s", species_id, name)
+            adapters = [inat_candidates, gbif_candidates, commons_candidates]
+            for adapter in adapters:
+                try:
+                    for cand in adapter(client, species_id, args.limit_per_source):
+                        if cand.image_id in known_ids:
+                            continue
+                        if cand.license not in ACCEPTED:
+                            continue
+                        if cand.license != "CC0" and not (cand.author or cand.attribution):
+                            LOGGER.info("Missing photographer credit: %s", cand.source_url)
+                            continue
+                        row = save_candidate(client, cand, output, known_hashes)
+                        if row is not None:
+                            old_rows.append(row)
+                            known_ids.add(cand.image_id)
+                            total += 1
+                except (httpx.HTTPError, ValueError, KeyError) as e:
+                    LOGGER.warning("Source %s failed for %s: %s", adapter.__name__, name, e)
     finally:
         client.close()
-    LOGGER.info("Added %s downloaded images to %s", total, csv_path)
+    output.finalize(old_rows)
+    LOGGER.info("Added %s downloaded images to %s", total, args.out)
     LOGGER.info("All items remain pending_review; do not publish without review.")
 
 
