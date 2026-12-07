@@ -6,6 +6,7 @@ an editor validates identity, attribution and license evidence.
 """
 from __future__ import annotations
 
+import sys
 import argparse
 import csv
 import hashlib
@@ -19,9 +20,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
-
+from concurrent.futures import ThreadPoolExecutor
 import httpx
 from PIL import Image, UnidentifiedImageError
+from collections import Counter
 
 LOGGER = logging.getLogger("ofelia")
 FIELDS = [
@@ -287,16 +289,58 @@ class GCSStorage:
         self.precondition_failed = PreconditionFailed
         # Fail early if the bucket is missing or the identity cannot list objects.
         self.bucket.reload()
+        LOGGER.info("GCSStorage initialized")
+
 
     def key(self, relative: str) -> str:
         return "/".join(part for part in (self.prefix, relative) if part)
 
     def load_rows(self) -> list[dict]:
-        prefix = self.key("metadata/records/")
-        rows = []
-        for blob in self.client.list_blobs(self.bucket, prefix=prefix):
-            if blob.name.endswith(".json"):
-                rows.append(json.loads(blob.download_as_text(encoding="utf-8")))
+        from google.api_core.exceptions import NotFound
+        csv_blob = self.bucket.blob(
+            self.key("metadata/images.csv")
+        )
+
+        # Load the consolidated metadata index
+        try:
+            content = csv_blob.download_as_text(
+                encoding="utf-8"
+            )
+            rows = list(csv.DictReader(io.StringIO(content)))
+
+        except NotFound:
+            rows = []
+
+        known_ids = {row["image_id"] for row in rows}
+
+        LOGGER.info("Loaded %s records from CSV", len(rows))
+
+        # Recover records not yet included in the CSV
+        recovered = 0
+
+        for blob in self.client.list_blobs(
+            self.bucket,
+            prefix=self.key("metadata/records/")
+        ):
+            if not blob.name.endswith(".json"):
+                continue
+
+            image_id = Path(blob.name).stem
+
+            if image_id in known_ids:
+                continue
+
+            row = json.loads(
+                blob.download_as_text(encoding="utf-8")
+            )
+
+            rows.append(row)
+            known_ids.add(row["image_id"])
+            recovered += 1
+            LOGGER.info("Recovered %s", blob.name)
+
+        LOGGER.info("Recovered %s records", recovered)
+
         return rows
 
     def save(self, relative: Path, raw: bytes, row: dict, content_type: str):
@@ -390,7 +434,10 @@ def save_candidate(client: Client, candidate: Candidate, output: LocalStorage | 
     return row
 
 
+CHECKPOINT_EVERY = 10
+
 def main():
+    print("start")
     parser = argparse.ArgumentParser(description="OFELIA image collector MVP")
     parser.add_argument("--species", type=Path, default=Path("species_306.csv"))
     parser.add_argument("--out", default="data", help="Local folder or gs://bucket/prefix")
@@ -400,7 +447,21 @@ def main():
     args = parser.parse_args()
     if not (1 <= args.limit_per_source <= 100):
         parser.error("--limit-per-source must be between 1 and 100 (small batch MVP)")
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    
+    logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-8s %(message)s",
+    datefmt="%H:%M:%S",
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ],
+    force=True
+    )
+
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.info("Image Collector started")
+
     output = GCSStorage(args.out, args.project) if args.out.startswith("gs://") else LocalStorage(args.out)
     old_rows = output.load_rows()
     LOGGER.info("Loaded %s existing metadata records", len(old_rows))
@@ -408,11 +469,39 @@ def main():
     known_hashes = {r["sha256"] for r in old_rows}
     client = Client(args.contact)
     total = 0
+    executor = ThreadPoolExecutor(max_workers=1)
+    save_future = None
+    last_checkpoint = 0
+
+    species_counts = Counter((row["species_id"], row["provider"]) for row in old_rows)
+    
+    adapters = {
+    "inaturalist": inat_candidates,
+    "gbif": gbif_candidates,
+    "wikimedia": commons_candidates
+    }
+
     try:
         for species_id, name in read_species(args.species):
             LOGGER.info("Species %s: %s", species_id, name)
-            adapters = [inat_candidates, gbif_candidates, commons_candidates]
-            for adapter in adapters:
+            
+            
+            for provider, adapter in adapters.items():
+                key = (species_id, provider)
+
+                existing = species_counts[key]
+
+                remaining = max(
+                    0, args.limit_per_source - existing
+                )
+
+                LOGGER.info(
+                    "%s: existing=%s, remaining=%s",
+                    provider, existing, remaining
+                )
+
+                if remaining == 0:
+                    continue
                 try:
                     for cand in adapter(client, species_id, args.limit_per_source):
                         if cand.image_id in known_ids:
@@ -426,11 +515,48 @@ def main():
                         if row is not None:
                             old_rows.append(row)
                             known_ids.add(cand.image_id)
+                            species_counts[key] += 1
                             total += 1
+                            # Asynchronous CSV checkpoint
+                            if isinstance(output, GCSStorage):
+                                if total - last_checkpoint >= CHECKPOINT_EVERY:
+
+                                    if save_future is None or save_future.done():
+
+                                        if save_future is not None:
+                                            save_future.result()
+
+                                        save_future = executor.submit(
+                                            output.finalize,
+                                            old_rows.copy()
+                                        )
+
+                                        last_checkpoint = total
+
+                                        LOGGER.info(
+                                            "Async CSV checkpoint scheduled: %s records",
+                                            len(old_rows)
+                                        )
+                            if species_counts[key] >= args.limit_per_source:
+                                break
                 except (httpx.HTTPError, ValueError, KeyError) as e:
                     LOGGER.warning("Source %s failed for %s: %s", adapter.__name__, name, e)
     finally:
         client.close()
+        try:
+              # Wait for the previous checkpoint
+              if save_future is not None:
+                  save_future.result()
+
+              # Save the complete final state
+              output.finalize(old_rows)
+
+              LOGGER.info(
+                  "Final CSV saved: %s records",
+                  len(old_rows)
+              )
+        finally:
+              executor.shutdown(wait=True)
     output.finalize(old_rows)
     LOGGER.info("Added %s downloaded images to %s", total, args.out)
     LOGGER.info("All items remain pending_review; do not publish without review.")
